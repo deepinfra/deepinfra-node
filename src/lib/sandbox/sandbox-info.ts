@@ -19,6 +19,8 @@ export interface SandboxInfo {
   tags: Record<string, string>;
   created_at: number;
   provider: string;
+  /** Why the sandbox failed; empty unless its state is "failed". */
+  fail_reason?: string;
 }
 
 export function parseSandboxInfo(data: Record<string, unknown>): SandboxInfo {
@@ -30,5 +32,6 @@ export function parseSandboxInfo(data: Record<string, unknown>): SandboxInfo {
     tags: (data.tags as Record<string, string>) ?? {},
     created_at: (data.created_at as number) ?? 0,
     provider: (data.provider as string) ?? "",
+    fail_reason: (data.fail_reason as string) ?? "",
   };
 }

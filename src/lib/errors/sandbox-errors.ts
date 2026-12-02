@@ -28,8 +28,24 @@ export class SandboxWaitError extends SandboxError {
 /** Waiting for a sandbox state transition timed out. */
 export class SandboxTimeoutError extends SandboxWaitError {}
 
-/** The sandbox entered a terminal failed/deleted state. */
-export class SandboxFailedError extends SandboxWaitError {}
+/**
+ * The sandbox entered a terminal failed/deleted state. `failReason` is the
+ * server's reason, e.g. why a custom image did not start.
+ */
+export class SandboxFailedError extends SandboxWaitError {
+  failReason: string;
+
+  constructor(
+    message: string,
+    {
+      sandboxId,
+      failReason = "",
+    }: { sandboxId?: string; failReason?: string } = {},
+  ) {
+    super(message, { sandboxId });
+    this.failReason = failReason;
+  }
+}
 
 /** The exec stream reported an error or ended without a return code. */
 export class SandboxExecError extends SandboxError {}
