@@ -13,7 +13,7 @@ export interface ExecOptions {
 
 export interface WaitOptions {
   wait?: boolean;
-  /** Seconds. 300 by default, 600 for a sandbox with a custom image, whose first pull can take minutes. */
+  /** Seconds. 300 by default, 720 for a sandbox with a custom image, whose first pull can take minutes. */
   waitTimeout?: number;
 }
 

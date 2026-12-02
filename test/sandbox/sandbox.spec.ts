@@ -16,6 +16,7 @@ import {
   Sandbox,
   SandboxFailedError,
   SandboxInfo,
+  SandboxTimeoutError,
 } from "@/index";
 
 function jsonResponse(status: number, body: unknown) {
@@ -113,7 +114,7 @@ describe("Sandbox", () => {
 
   it.each([
     ["", 300],
-    ["python:3.12-slim", 600],
+    ["python:3.12-slim", 720],
   ])(
     "create() sends image %j only when given and waits %i s for it by default",
     async (image, waitTimeout) => {
@@ -136,6 +137,56 @@ describe("Sandbox", () => {
       }
     },
   );
+
+  it("waitUntilRunning() and start() wait 720 s by default for a custom image", async () => {
+    requestMock.mockResolvedValueOnce(bufferResponse(200, Buffer.alloc(0)));
+    const wait = jest
+      .spyOn(Sandbox.prototype as any, "waitForState")
+      .mockImplementation(function (this: Sandbox) {
+        return Promise.resolve(this);
+      });
+    try {
+      const sb = testSandbox(
+        { image: "docker.io/library/python@sha256:abc", state: "stopped" },
+        client,
+      );
+      await sb.waitUntilRunning();
+      await sb.start();
+      expect(wait.mock.calls).toEqual([
+        ["running", 720],
+        ["running", 720],
+      ]);
+    } finally {
+      wait.mockRestore();
+    }
+  });
+
+  it("create() keeps polling after a failed status check", async () => {
+    requestMock
+      .mockResolvedValueOnce(jsonResponse(200, { sandbox_id: "sb_1" }))
+      .mockResolvedValueOnce(jsonResponse(500, { error: "boom" }))
+      .mockResolvedValueOnce(
+        jsonResponse(200, { sandbox_id: "sb_1", state: "running" }),
+      );
+
+    const sb = await Sandbox.create({ client });
+
+    expect(sb.state).toBe("running");
+  });
+
+  it("create() times out with the sandbox id when status checks keep failing", async () => {
+    requestMock
+      .mockResolvedValueOnce(jsonResponse(200, { sandbox_id: "sb_1" }))
+      .mockResolvedValueOnce(jsonResponse(500, { error: "boom" }));
+
+    const error = await Sandbox.create({ client, waitTimeout: 0 }).catch(
+      (e: unknown) => e,
+    );
+
+    expect(error).toBeInstanceOf(SandboxTimeoutError);
+    expect((error as SandboxTimeoutError).sandboxId).toBe("sb_1");
+    expect((error as SandboxTimeoutError).message).toContain("500: boom");
+  });
 
   it("create() rejects with SandboxFailedError and the server's reason if the sandbox fails", async () => {
     const reason = "Container failed to start (StartError)";
