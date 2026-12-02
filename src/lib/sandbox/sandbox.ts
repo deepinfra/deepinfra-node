@@ -6,6 +6,8 @@ import {
   parseJsonBody,
 } from "@/lib/http";
 import {
+  APIConnectionError,
+  APIStatusError,
   NotFoundError,
   SandboxFailedError,
   SandboxTimeoutError,
@@ -35,8 +37,8 @@ import { SandboxFS } from "@/lib/sandbox/sandbox-fs";
 import { backoffDelays, sleep } from "@/lib/utils/backoff";
 
 const DEFAULT_WAIT_TIMEOUT = 300;
-// The server gives a custom image's first pull up to 480 s.
-const IMAGE_WAIT_TIMEOUT = 600;
+// Outlasts the server, which fails a custom image still starting after 600 to 660 s.
+const IMAGE_WAIT_TIMEOUT = 720;
 const DEFAULT_EXEC_TIMEOUT = 60;
 const EXEC_HTTP_GRACE = 30;
 
@@ -191,7 +193,8 @@ export class Sandbox {
     return this;
   }
 
-  waitUntilRunning(timeout = DEFAULT_WAIT_TIMEOUT): Promise<this> {
+  /** Seconds; by default 300, or 720 for a sandbox with a custom image. */
+  waitUntilRunning(timeout = defaultWaitTimeout(this.image)): Promise<this> {
     return this.waitForState(RUNNING, timeout);
   }
 
@@ -219,9 +222,7 @@ export class Sandbox {
   async start({ wait = true, waitTimeout }: WaitOptions = {}): Promise<void> {
     await this._client.request(opSpec(this.id, "start"));
     if (wait) {
-      await this.waitUntilRunning(
-        waitTimeout ?? defaultWaitTimeout(this.image),
-      );
+      await this.waitUntilRunning(waitTimeout);
     }
   }
 
@@ -306,16 +307,34 @@ export class Sandbox {
     const deadline = Date.now() + timeoutSeconds * 1000;
     const delays = backoffDelays();
     for (;;) {
-      await this.refresh();
-      this.checkWaitState(target);
-      if (this.state === target) {
-        return this;
+      const pollError = await this.tryRefresh();
+      if (!pollError) {
+        this.checkWaitState(target);
+        if (this.state === target) {
+          return this;
+        }
       }
       const delay = delays.next().value;
       if (Date.now() + delay * 1000 > deadline) {
-        throw this.waitTimeoutError(target, timeoutSeconds);
+        throw this.waitTimeoutError(target, timeoutSeconds, pollError);
       }
       await sleep(delay * 1000);
+    }
+  }
+
+  /**
+   * refresh() for a wait: an error a later poll may not hit (5xx, 429, no
+   * response) is returned, so one failed poll does not end the wait.
+   */
+  private async tryRefresh(): Promise<Error | undefined> {
+    try {
+      await this.refresh();
+      return undefined;
+    } catch (error) {
+      if (isTransient(error)) {
+        return error;
+      }
+      throw error;
     }
   }
 
@@ -335,10 +354,14 @@ export class Sandbox {
   private waitTimeoutError(
     target: SandboxState,
     timeoutSeconds: number,
+    pollError?: Error,
   ): SandboxTimeoutError {
+    const lastPoll = pollError
+      ? `; the last status check failed: ${pollError.message}`
+      : "";
     return new SandboxTimeoutError(
       `Sandbox ${this.id} still ${JSON.stringify(this.state)} (waiting for ${JSON.stringify(target)}) ` +
-        `after ${timeoutSeconds}s (terminate it if unwanted)`,
+        `after ${timeoutSeconds}s (terminate it if unwanted)${lastPoll}`,
       { sandboxId: this.id },
     );
   }
@@ -387,6 +410,16 @@ function fromList(
 
 function defaultWaitTimeout(image: string): number {
   return image ? IMAGE_WAIT_TIMEOUT : DEFAULT_WAIT_TIMEOUT;
+}
+
+function isTransient(
+  error: unknown,
+): error is APIConnectionError | APIStatusError {
+  return (
+    error instanceof APIConnectionError ||
+    (error instanceof APIStatusError &&
+      (error.statusCode >= 500 || error.statusCode === 429))
+  );
 }
 
 function createSpec(

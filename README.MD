@@ -63,7 +63,7 @@ The image comes from Docker Hub, `ghcr.io`, `quay.io`, `gcr.io`,
 It is pinned to its linux/amd64 digest at create, so `start()` later runs the
 same image. Commands run as root, and the image's `ENTRYPOINT` and `CMD` are
 not run. A first pull can take minutes, so with an image `create()` waits up
-to 600 seconds by default. An image that cannot start leaves the sandbox
+to 720 seconds by default. An image that cannot start leaves the sandbox
 `failed`, and `SandboxFailedError.failReason` (or `sb.failReason`) says why.
 
 Stream output while a command runs — the last event carries the exit code:
