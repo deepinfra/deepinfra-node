@@ -35,6 +35,8 @@ import { SandboxFS } from "@/lib/sandbox/sandbox-fs";
 import { backoffDelays, sleep } from "@/lib/utils/backoff";
 
 const DEFAULT_WAIT_TIMEOUT = 300;
+// The server gives a custom image's first pull up to 480 s.
+const IMAGE_WAIT_TIMEOUT = 600;
 const DEFAULT_EXEC_TIMEOUT = 60;
 const EXEC_HTTP_GRACE = 30;
 
@@ -91,6 +93,11 @@ export class Sandbox {
     return this.info.provider;
   }
 
+  /** Why the sandbox failed; empty unless its state is "failed". */
+  get failReason(): string {
+    return this.info.fail_reason ?? "";
+  }
+
   toString(): string {
     return `Sandbox(id=${JSON.stringify(this.id)}, state=${JSON.stringify(this.state)}, plan=${JSON.stringify(this.plan)})`;
   }
@@ -115,14 +122,15 @@ export class Sandbox {
   /** Create a sandbox; by default block until it is running. */
   static async create({
     plan = "",
+    image = "",
     timeout,
     tags,
     wait = true,
-    waitTimeout = DEFAULT_WAIT_TIMEOUT,
+    waitTimeout,
     client,
   }: CreateOptions = {}): Promise<Sandbox> {
     const c = client ?? defaultClient();
-    const response = await c.request(createSpec(plan, timeout, tags));
+    const response = await c.request(createSpec(plan, image, timeout, tags));
     const body = parseJsonBody(response.data) as { sandbox_id: string };
     const sandbox = new Sandbox(
       parseSandboxInfo({ sandbox_id: body.sandbox_id }),
@@ -130,7 +138,9 @@ export class Sandbox {
         client: c,
       },
     );
-    await (wait ? sandbox.waitUntilRunning(waitTimeout) : sandbox.refresh());
+    await (wait
+      ? sandbox.waitUntilRunning(waitTimeout ?? defaultWaitTimeout(image))
+      : sandbox.refresh());
     return sandbox;
   }
 
@@ -205,13 +215,13 @@ export class Sandbox {
     }
   }
 
-  async start({
-    wait = true,
-    waitTimeout = DEFAULT_WAIT_TIMEOUT,
-  }: WaitOptions = {}): Promise<void> {
+  /** Start a stopped sandbox; on another node a custom image is pulled again. */
+  async start({ wait = true, waitTimeout }: WaitOptions = {}): Promise<void> {
     await this._client.request(opSpec(this.id, "start"));
     if (wait) {
-      await this.waitUntilRunning(waitTimeout);
+      await this.waitUntilRunning(
+        waitTimeout ?? defaultWaitTimeout(this.image),
+      );
     }
   }
 
@@ -311,10 +321,12 @@ export class Sandbox {
 
   private checkWaitState(target: SandboxState): void {
     if (TERMINAL_STATES.has(this.state) && this.state !== target) {
+      const reason = this.failReason ? `: ${this.failReason}` : "";
       throw new SandboxFailedError(
-        `Sandbox ${this.id} entered state ${JSON.stringify(this.state)}`,
+        `Sandbox ${this.id} entered state ${JSON.stringify(this.state)}${reason}`,
         {
           sandboxId: this.id,
+          failReason: this.failReason,
         },
       );
     }
@@ -373,8 +385,13 @@ function fromList(
   return tags ? sandboxes.filter((sb) => tagsMatch(tags, sb.tags)) : sandboxes;
 }
 
+function defaultWaitTimeout(image: string): number {
+  return image ? IMAGE_WAIT_TIMEOUT : DEFAULT_WAIT_TIMEOUT;
+}
+
 function createSpec(
   plan: string,
+  image: string,
   timeout: Duration | undefined,
   tags: Record<string, string> | undefined,
 ): RequestSpec {
@@ -385,6 +402,7 @@ function createSpec(
       plan,
       tags: tags ?? {},
       timeout_seconds: timeout === undefined ? 0 : parseDuration(timeout),
+      ...(image ? { image } : {}),
     },
   };
 }

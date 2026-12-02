@@ -111,16 +111,52 @@ describe("Sandbox", () => {
     expect(createCall.headers.Authorization).toBe("Bearer test-key");
   });
 
-  it("create() rejects with SandboxFailedError if the sandbox enters a terminal state", async () => {
+  it.each([
+    ["", 300],
+    ["python:3.12-slim", 600],
+  ])(
+    "create() sends image %j only when given and waits %i s for it by default",
+    async (image, waitTimeout) => {
+      requestMock.mockResolvedValueOnce(
+        jsonResponse(200, { sandbox_id: "sb_1" }),
+      );
+      const wait = jest
+        .spyOn(Sandbox.prototype, "waitUntilRunning")
+        .mockImplementation(function (this: Sandbox) {
+          return Promise.resolve(this);
+        });
+      try {
+        await Sandbox.create({ image, client });
+        expect(requestMock.mock.calls[0][0].data.image).toBe(
+          image || undefined,
+        );
+        expect(wait).toHaveBeenCalledWith(waitTimeout);
+      } finally {
+        wait.mockRestore();
+      }
+    },
+  );
+
+  it("create() rejects with SandboxFailedError and the server's reason if the sandbox fails", async () => {
+    const reason = "Container failed to start (StartError)";
     requestMock
       .mockResolvedValueOnce(jsonResponse(200, { sandbox_id: "sb_1" }))
       .mockResolvedValueOnce(
-        jsonResponse(200, { sandbox_id: "sb_1", state: "failed" }),
+        jsonResponse(200, {
+          sandbox_id: "sb_1",
+          state: "failed",
+          fail_reason: reason,
+        }),
       );
 
-    await expect(Sandbox.create({ client })).rejects.toThrow(
-      SandboxFailedError,
-    );
+    const error = await Sandbox.create({
+      image: "gcr.io/distroless/static-debian12",
+      client,
+    }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SandboxFailedError);
+    expect((error as SandboxFailedError).message).toContain(reason);
+    expect((error as SandboxFailedError).failReason).toBe(reason);
+    expect((error as SandboxFailedError).sandboxId).toBe("sb_1");
   });
 
   it("fromId() fetches and maps a sandbox's info", async () => {

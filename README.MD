@@ -44,9 +44,27 @@ await sb.terminate(); // deletes the sandbox (stays fetchable by id as "deleted"
 
 `/workspace` is the only path `fs.write`/`fs.read` accept, and it's the only
 part of the filesystem that survives `stop()`/`start()` — everything else
-(e.g. packages installed with `pip`/`apt` outside it) resets to the base
+(e.g. packages installed with `pip`/`apt` outside it) resets to the sandbox's
 image on restart, and the sandbox's idle timeout has the same effect as an
 explicit `stop()`.
+
+### Custom images
+
+Boot from a public container image instead of the default one:
+
+```typescript
+const sb = await Sandbox.create({ image: "python:3.12-slim" });
+console.log(sb.image); // docker.io/library/python:3.12-slim@sha256:...
+```
+
+The image comes from Docker Hub, `ghcr.io`, `quay.io`, `gcr.io`,
+`public.ecr.aws`, `mcr.microsoft.com` or `nvcr.io`. It needs `/bin/sh`
+(busybox is enough) and may be at most 4 GiB compressed and 20 GB unpacked.
+It is pinned to its linux/amd64 digest at create, so `start()` later runs the
+same image. Commands run as root, and the image's `ENTRYPOINT` and `CMD` are
+not run. A first pull can take minutes, so with an image `create()` waits up
+to 600 seconds by default. An image that cannot start leaves the sandbox
+`failed`, and `SandboxFailedError.failReason` (or `sb.failReason`) says why.
 
 Stream output while a command runs — the last event carries the exit code:
 
@@ -109,7 +127,8 @@ Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 an alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create()` fails
 while waiting for it to come up, the raised error carries `.sandboxId` so you
-can inspect or terminate the sandbox it created.
+can inspect or terminate the sandbox it created; `SandboxFailedError` also
+carries the server's `.failReason`.
 
 See [`examples/sandbox-quickstart.ts`](examples/sandbox-quickstart.ts) for a runnable end-to-end example.
 
