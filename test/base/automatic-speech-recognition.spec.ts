@@ -5,6 +5,7 @@ const postMock = jest
 import { ROOT_URL } from "@/lib/constants/client";
 import { AutomaticSpeechRecognition } from "@/index";
 import FormData from "form-data";
+import { PassThrough } from "stream";
 
 jest.mock("axios", () => {
   const mockAxiosInstance = {
@@ -45,5 +46,28 @@ describe("AutomaticSpeechRecognition", () => {
         }),
       }),
     );
+  });
+
+  it("should send string fields without JSON quotes", async () => {
+    await model.generate({
+      audio: Buffer.from("audio"),
+      language: "en",
+      task: "translate",
+      temperature: 0.2,
+      condition_on_previous_text: false,
+    });
+
+    const formData: FormData = postMock.mock.lastCall[1];
+    const chunks: Buffer[] = [];
+    for await (const chunk of formData.pipe(new PassThrough())) {
+      chunks.push(Buffer.from(chunk));
+    }
+    const body = Buffer.concat(chunks).toString();
+    const field = (name: string) =>
+      body.match(new RegExp(`name="${name}"\\r\\n\\r\\n(.*)\\r\\n`))?.[1];
+    expect(field("language")).toBe("en");
+    expect(field("task")).toBe("translate");
+    expect(field("temperature")).toBe("0.2");
+    expect(field("condition_on_previous_text")).toBe("false");
   });
 });

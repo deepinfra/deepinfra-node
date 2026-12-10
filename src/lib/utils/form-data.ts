@@ -21,6 +21,8 @@ export const FormDataUtils = {
           value as ReadStreamInput,
         );
         formData.append(key, readStream);
+      } else if (typeof value === "string") {
+        formData.append(key, value);
       } else {
         formData.append(key, JSON.stringify(value));
       }
