@@ -22,7 +22,7 @@ out, and tear it down — in a few lines:
 ```typescript
 import { Sandbox } from "deepinfra";
 
-const sb = await Sandbox.create({ plan: "medium", timeout: "10m" }); // resolves once running
+const sb = await Sandbox.create({ plan: "small", timeout: "10m" }); // resolves once running
 
 const r = await sb.exec(
   "bash",
@@ -65,6 +65,29 @@ same image. Commands run as root, and the image's `ENTRYPOINT` and `CMD` are
 not run. A first pull can take minutes, so with an image `create()` waits up
 to 720 seconds by default. An image that cannot start leaves the sandbox
 `failed`, and `SandboxFailedError.failReason` (or `sb.failReason`) says why.
+
+### Network rules
+
+A sandbox can reach the public internet by default. A network rule limits that:
+
+```typescript
+const offline = await Sandbox.create({ network: "blocked" }); // reaches nothing
+const sb = await Sandbox.create({ network: "allowlist" }); // reaches only api.deepinfra.com, and DNS
+console.log(sb.network); // { mode: "allowlist", allow: ["api.deepinfra.com"], status: "applied" }
+
+await sb.setNetwork("public"); // works on a running or a stopped sandbox
+```
+
+`create()` resolves once the rule is in force. On a running sandbox
+`setNetwork()` waits for that too, for up to 60 seconds (`waitTimeout`), then
+throws `SandboxTimeoutError`. With `wait: false` it resolves after one call, and
+the rule may still be `pending`: until it is `applied`, the earlier rule may
+still hold, and unless the new rule is `public`, `exec` and `fs` calls throw
+`ConflictError` (409). Call `setNetwork()` again to wait for it. A sandbox with
+a rule other than `public` takes longer to create.
+
+`allowlist` limits where a sandbox connects, not what leaves it. Keep API keys
+with the `compute:sandbox` scope out of it: such a key can change the rule.
 
 Stream output while a command runs — the last event carries the exit code:
 
@@ -123,8 +146,9 @@ await sb.exec("python3", "/workspace/script.py", { timeout: "30m" });
 
 Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 `ConflictError` (409, e.g. exec on a stopped sandbox), `RateLimitError`
-(429; for sandboxes that's the per-account cap — `TooManySandboxesError` is
-an alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
+(429; for sandboxes that's one of the per-account caps, on active sandboxes or
+on all of them with stopped ones included — `TooManySandboxesError` is an
+alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create()` fails
 while waiting for it to come up, the raised error carries `.sandboxId` so you
 can inspect or terminate the sandbox it created; `SandboxFailedError` also

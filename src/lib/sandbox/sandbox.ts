@@ -14,8 +14,10 @@ import {
 } from "@/lib/errors";
 import {
   SandboxInfo,
+  SandboxNetwork,
   SandboxState,
   parseSandboxInfo,
+  parseSandboxNetwork,
 } from "@/lib/sandbox/sandbox-info";
 import { SandboxPlan, parseSandboxPlan } from "@/lib/sandbox/sandbox-plan";
 import { ExecResult } from "@/lib/sandbox/exec-result";
@@ -23,6 +25,8 @@ import {
   ExecOptions,
   WaitOptions,
   CreateOptions,
+  NetworkRule,
+  SetNetworkOptions,
 } from "@/lib/sandbox/sandbox-options";
 import {
   ExecEvent,
@@ -41,6 +45,11 @@ const DEFAULT_WAIT_TIMEOUT = 300;
 const IMAGE_WAIT_TIMEOUT = 720;
 const DEFAULT_EXEC_TIMEOUT = 60;
 const EXEC_HTTP_GRACE = 30;
+const NETWORK_WAIT_TIMEOUT = 60;
+// One call waits 10 s for the node, and up to about 30 s when the cluster is slow.
+const NETWORK_HTTP_TIMEOUT = 45;
+// The one list the server takes for "allowlist" for now.
+const DEFAULT_ALLOW = ["api.deepinfra.com"];
 
 const RUNNING: SandboxState = "running";
 const STOPPED: SandboxState = "stopped";
@@ -100,6 +109,11 @@ export class Sandbox {
     return this.info.fail_reason ?? "";
   }
 
+  /** The network rule; null from a server older than network rules. */
+  get network(): SandboxNetwork | null {
+    return this.info.network ?? null;
+  }
+
   toString(): string {
     return `Sandbox(id=${JSON.stringify(this.id)}, state=${JSON.stringify(this.state)}, plan=${JSON.stringify(this.plan)})`;
   }
@@ -127,12 +141,15 @@ export class Sandbox {
     image = "",
     timeout,
     tags,
+    network,
     wait = true,
     waitTimeout,
     client,
   }: CreateOptions = {}): Promise<Sandbox> {
     const c = client ?? defaultClient();
-    const response = await c.request(createSpec(plan, image, timeout, tags));
+    const response = await c.request(
+      createSpec(plan, image, timeout, tags, network),
+    );
     const body = parseJsonBody(response.data) as { sandbox_id: string };
     const sandbox = new Sandbox(
       parseSandboxInfo({ sandbox_id: body.sandbox_id }),
@@ -226,6 +243,46 @@ export class Sandbox {
     }
   }
 
+  /**
+   * Change what a running or stopped sandbox can reach. By default resolve
+   * once the rule is in force; with `wait: false` it may still be "pending".
+   */
+  async setNetwork(
+    rule: NetworkRule,
+    {
+      allow,
+      wait = true,
+      waitTimeout = NETWORK_WAIT_TIMEOUT,
+    }: SetNetworkOptions = {},
+  ): Promise<SandboxNetwork> {
+    const spec: RequestSpec = {
+      method: "PUT",
+      path: idPath(this.id, "network"),
+      json: networkBody(rule, allow),
+      timeout: NETWORK_HTTP_TIMEOUT,
+    };
+    const deadline = Date.now() + waitTimeout * 1000;
+    const delays = backoffDelays();
+    for (;;) {
+      const response = await this._client.request(spec);
+      const network = parseSandboxNetwork(
+        parseJsonBody(response.data) as Record<string, unknown>,
+      );
+      this.info.network = network;
+      if (!wait || network.status !== "pending") {
+        return network;
+      }
+      const delay = delays.next().value;
+      if (Date.now() + delay * 1000 > deadline) {
+        throw new SandboxTimeoutError(
+          `Network rule of sandbox ${this.id} still pending after ${waitTimeout}s`,
+          { sandboxId: this.id },
+        );
+      }
+      await sleep(delay * 1000);
+    }
+  }
+
   async terminate(): Promise<void> {
     await this._client.request(deleteSpec(this.id));
   }
@@ -310,7 +367,7 @@ export class Sandbox {
       const pollError = await this.tryRefresh();
       if (!pollError) {
         this.checkWaitState(target);
-        if (this.state === target) {
+        if (this.reached(target)) {
           return this;
         }
       }
@@ -338,6 +395,22 @@ export class Sandbox {
     }
   }
 
+  /** A running sandbox refuses exec until a rule narrower than public is in force. */
+  private reached(target: SandboxState): boolean {
+    return (
+      this.state === target &&
+      (target !== RUNNING || !this.restrictionPending())
+    );
+  }
+
+  private restrictionPending(): boolean {
+    return (
+      this.network !== null &&
+      this.network.mode !== "public" &&
+      this.network.status === "pending"
+    );
+  }
+
   private checkWaitState(target: SandboxState): void {
     if (TERMINAL_STATES.has(this.state) && this.state !== target) {
       const reason = this.failReason ? `: ${this.failReason}` : "";
@@ -359,8 +432,11 @@ export class Sandbox {
     const lastPoll = pollError
       ? `; the last status check failed: ${pollError.message}`
       : "";
+    const pending = this.restrictionPending()
+      ? " with its network rule pending"
+      : "";
     return new SandboxTimeoutError(
-      `Sandbox ${this.id} still ${JSON.stringify(this.state)} (waiting for ${JSON.stringify(target)}) ` +
+      `Sandbox ${this.id} still ${JSON.stringify(this.state)}${pending} (waiting for ${JSON.stringify(target)}) ` +
         `after ${timeoutSeconds}s (terminate it if unwanted)${lastPoll}`,
       { sandboxId: this.id },
     );
@@ -427,6 +503,7 @@ function createSpec(
   image: string,
   timeout: Duration | undefined,
   tags: Record<string, string> | undefined,
+  network: NetworkRule | undefined,
 ): RequestSpec {
   return {
     method: "POST",
@@ -436,7 +513,24 @@ function createSpec(
       tags: tags ?? {},
       timeout_seconds: timeout === undefined ? 0 : parseDuration(timeout),
       ...(image ? { image } : {}),
+      ...(network === undefined ? {} : { network: networkBody(network) }),
     },
+  };
+}
+
+/** The wire form of a rule; the server refuses a list its mode does not take. */
+function networkBody(
+  rule: NetworkRule,
+  allow?: string[],
+): { mode: string; allow: string[] } {
+  const given: { mode: string; allow?: string[] } =
+    typeof rule === "string" ? { mode: rule } : rule;
+  return {
+    mode: given.mode,
+    allow:
+      allow ??
+      given.allow ??
+      (given.mode === "allowlist" ? [...DEFAULT_ALLOW] : []),
   };
 }
 
