@@ -66,6 +66,23 @@ not run. A first pull can take minutes, so with an image `create()` waits up
 to 720 seconds by default. An image that cannot start leaves the sandbox
 `failed`, and `SandboxFailedError.failReason` (or `sb.failReason`) says why.
 
+### Docker
+
+`docker` and `docker compose` work in the default image through `exec`:
+
+```typescript
+const sb = await Sandbox.create({ plan: "small" });
+const r = await sb.exec("docker", "run", "--rm", "alpine", "echo", "hi", {
+  timeout: "5m",
+});
+console.log(r.stdout); // hi
+```
+
+The Docker daemon starts on the first `docker` command, which takes about a
+second longer. Images are gone after a `stop()`, and pulls need the `public`
+[network rule](#network-rules). Custom images do not get Docker. See the
+[Docker docs](https://docs.deepinfra.com/sandboxes/overview#docker) for more.
+
 ### Network rules
 
 A sandbox can reach the public internet by default. A network rule limits that:
@@ -88,6 +105,8 @@ a rule other than `public` takes longer to create.
 
 `allowlist` limits where a sandbox connects, not what leaves it. Keep API keys
 with the `compute:sandbox` scope out of it: such a key can change the rule.
+
+### Streaming, cleanup, lookups and errors
 
 Stream output while a command runs — the last event carries the exit code:
 
