@@ -11,12 +11,15 @@ jest.mock("@/lib/utils/backoff", () => ({
 }));
 
 import {
+  CapacityError,
   ConflictError,
   DeepInfraClient,
   NetworkRule,
   Sandbox,
+  SandboxError,
   SandboxTimeoutError,
 } from "@/index";
+import { sleep } from "@/lib/utils/backoff";
 
 const API_HOSTS = ["api.deepinfra.com"];
 const client = new DeepInfraClient("test-key");
@@ -39,6 +42,10 @@ function info(network?: unknown) {
   return { sandbox_id: "sb_1", state: "running", network };
 }
 
+function sentMethods() {
+  return requestMock.mock.calls.map(([call]) => call.method);
+}
+
 function runningSandbox() {
   return new Sandbox(
     {
@@ -57,6 +64,8 @@ function runningSandbox() {
 describe("Sandbox network rules", () => {
   beforeEach(() => {
     requestMock.mockReset();
+    // Not a transient error, so a request too many ends a wait.
+    requestMock.mockRejectedValue(new Error("unexpected request"));
   });
 
   it.each<[NetworkRule, unknown]>([
@@ -113,9 +122,22 @@ describe("Sandbox network rules", () => {
     },
   );
 
+  it("create() takes the null network of another handle as not given", async () => {
+    requestMock
+      .mockResolvedValueOnce(reply({ sandbox_id: "sb_2" }))
+      .mockResolvedValueOnce(reply(info()));
+    const other = runningSandbox();
+    expect(other.network).toBeNull();
+
+    await Sandbox.create({ network: other.network, client });
+
+    expect(requestMock.mock.calls[0][0].data).not.toHaveProperty("network");
+  });
+
   it("setNetwork() repeats the PUT until the rule is applied", async () => {
     requestMock
       .mockResolvedValueOnce(reply(rule("allowlist", "pending")))
+      .mockResolvedValueOnce(reply(info(rule("allowlist", "pending"))))
       .mockResolvedValueOnce(reply(rule("allowlist", "applied")));
 
     const sb = runningSandbox();
@@ -123,14 +145,97 @@ describe("Sandbox network rules", () => {
 
     expect(network).toEqual(rule("allowlist", "applied"));
     expect(sb.network).toEqual(network);
-    expect(requestMock).toHaveBeenCalledTimes(2);
-    for (const [call] of requestMock.mock.calls) {
-      expect(call).toMatchObject({
+    expect(sentMethods()).toEqual(["PUT", "GET", "PUT"]);
+    for (const index of [0, 2]) {
+      expect(requestMock.mock.calls[index][0]).toMatchObject({
         method: "PUT",
         url: "https://api.deepinfra.com/v1/sandboxes/sb_1/network",
         data: { mode: "allowlist", allow: API_HOSTS },
       });
     }
+  });
+
+  it("setNetwork() sends no second PUT once a check sees the rule applied", async () => {
+    requestMock
+      .mockResolvedValueOnce(reply(rule("blocked", "pending")))
+      .mockResolvedValueOnce(reply(info(rule("blocked", "applied"))));
+
+    const network = await runningSandbox().setNetwork("blocked");
+
+    expect(network).toEqual(rule("blocked", "applied"));
+    expect(sentMethods()).toEqual(["PUT", "GET"]);
+  });
+
+  it("setNetwork() does not overwrite a rule another call set meanwhile", async () => {
+    requestMock
+      .mockResolvedValueOnce(reply(rule("public", "pending")))
+      .mockResolvedValueOnce(reply(info(rule("blocked", "pending"))));
+
+    const sb = runningSandbox();
+    const error = await sb.setNetwork("public").catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(SandboxError);
+    expect((error as SandboxError).message).toBe(
+      'Network rule of sandbox sb_1 was changed to "blocked" by another call',
+    );
+    expect(sb.network).toEqual(rule("blocked", "pending"));
+    expect(sentMethods()).toEqual(["PUT", "GET"]);
+  });
+
+  it("setNetwork() rejects when the reply names another mode, wait: false included", async () => {
+    requestMock.mockResolvedValueOnce(reply(rule("public", "applied")));
+
+    const sb = runningSandbox();
+    await expect(sb.setNetwork("blocked", { wait: false })).rejects.toThrow(
+      'was changed to "public" by another call',
+    );
+    expect(sb.network).toEqual(rule("public", "applied"));
+  });
+
+  it("setNetwork() keeps waiting after a failed check and a failed repeat", async () => {
+    requestMock
+      .mockResolvedValueOnce(reply(rule("blocked", "pending")))
+      .mockResolvedValueOnce(reply({ error: "oops" }, 500))
+      .mockResolvedValueOnce(reply(info(rule("blocked", "pending"))))
+      .mockResolvedValueOnce(reply({ error: "slow down" }, 429))
+      .mockResolvedValueOnce(reply(info(rule("blocked", "pending"))))
+      .mockResolvedValueOnce(reply(rule("blocked", "applied")));
+
+    const network = await runningSandbox().setNetwork("blocked");
+
+    expect(network.status).toBe("applied");
+    expect(sentMethods()).toEqual(["PUT", "GET", "GET", "PUT", "GET", "PUT"]);
+  });
+
+  it("setNetwork() names the last failure when it times out", async () => {
+    requestMock
+      .mockResolvedValueOnce(reply(rule("blocked", "pending")))
+      .mockResolvedValue(reply({ error: "oops" }, 500));
+
+    // Room for one repeat; sleep() is mocked, so the clock is moved by hand.
+    const start = Date.now();
+    const now = jest.spyOn(Date, "now").mockReturnValue(start);
+    jest.mocked(sleep).mockImplementationOnce(async () => {
+      now.mockReturnValue(start + 1000);
+    });
+    const error = await runningSandbox()
+      .setNetwork("blocked", { waitTimeout: 1 })
+      .catch((e: unknown) => e);
+    now.mockRestore();
+
+    expect(error).toBeInstanceOf(SandboxTimeoutError);
+    expect((error as Error).message).toMatch(
+      /still pending after 1s; the last status check failed: .*oops/,
+    );
+  });
+
+  it("setNetwork() rejects at once when the first PUT fails", async () => {
+    requestMock.mockResolvedValueOnce(reply({ error: "unavailable" }, 503));
+
+    await expect(runningSandbox().setNetwork("blocked")).rejects.toThrow(
+      CapacityError,
+    );
+    expect(requestMock).toHaveBeenCalledTimes(1);
   });
 
   it("setNetwork() with wait: false resolves with a pending rule", async () => {

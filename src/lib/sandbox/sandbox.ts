@@ -9,6 +9,7 @@ import {
   APIConnectionError,
   APIStatusError,
   NotFoundError,
+  SandboxError,
   SandboxFailedError,
   SandboxTimeoutError,
 } from "@/lib/errors";
@@ -246,6 +247,7 @@ export class Sandbox {
   /**
    * Change what a running or stopped sandbox can reach. By default resolve
    * once the rule is in force; with `wait: false` it may still be "pending".
+   * Throws SandboxError if another call changed the rule meanwhile.
    */
   async setNetwork(
     rule: NetworkRule,
@@ -255,32 +257,26 @@ export class Sandbox {
       waitTimeout = NETWORK_WAIT_TIMEOUT,
     }: SetNetworkOptions = {},
   ): Promise<SandboxNetwork> {
-    const spec: RequestSpec = {
-      method: "PUT",
-      path: idPath(this.id, "network"),
-      json: networkBody(rule, allow),
-      timeout: NETWORK_HTTP_TIMEOUT,
-    };
+    const body = networkBody(rule, allow);
     const deadline = Date.now() + waitTimeout * 1000;
     const delays = backoffDelays();
-    for (;;) {
-      const response = await this._client.request(spec);
-      const network = parseSandboxNetwork(
-        parseJsonBody(response.data) as Record<string, unknown>,
-      );
-      this.info.network = network;
-      if (!wait || network.status !== "pending") {
-        return network;
-      }
+    let network = await this.putNetwork(body);
+    let pollError: Error | undefined;
+    while (wait && network.status === "pending") {
       const delay = delays.next().value;
       if (Date.now() + delay * 1000 > deadline) {
         throw new SandboxTimeoutError(
-          `Network rule of sandbox ${this.id} still pending after ${waitTimeout}s`,
+          `Network rule of sandbox ${this.id} still pending after ${waitTimeout}s` +
+            lastPollText(pollError),
           { sandboxId: this.id },
         );
       }
       await sleep(delay * 1000);
+      pollError = await transientErrorOf(async () => {
+        network = await this.repeatNetwork(body);
+      });
     }
+    return network;
   }
 
   async terminate(): Promise<void> {
@@ -300,7 +296,8 @@ export class Sandbox {
    * Run a command and yield its output while it runs; the last event is its
    * exit status. The command starts when iteration starts. Leaving the loop
    * early stops the reading, not the command, which runs until it exits or
-   * reaches its timeout.
+   * reaches its timeout. It then no longer counts as activity: the sandbox's
+   * idle timeout can stop it, so keep that longer than the command.
    */
   execStream(cmd: string, ...args: string[]): AsyncGenerator<ExecEvent>;
   execStream(
@@ -326,6 +323,45 @@ export class Sandbox {
 
   // -- internals --
 
+  private async putNetwork(body: NetworkBody): Promise<SandboxNetwork> {
+    const response = await this._client.request({
+      method: "PUT",
+      path: idPath(this.id, "network"),
+      json: body,
+      timeout: NETWORK_HTTP_TIMEOUT,
+    });
+    const network = parseSandboxNetwork(
+      parseJsonBody(response.data) as Record<string, unknown>,
+    );
+    this.info.network = network;
+    this.checkNetworkMode(network, body.mode);
+    return network;
+  }
+
+  /**
+   * Check the rule before the PUT, so as not to undo another call's change.
+   * The PUT makes the server wait for the node; a GET alone can lag a minute.
+   */
+  private async repeatNetwork(body: NetworkBody): Promise<SandboxNetwork> {
+    await this.refresh();
+    const network = this.network;
+    if (network) {
+      this.checkNetworkMode(network, body.mode);
+      if (network.status !== "pending") {
+        return network;
+      }
+    }
+    return this.putNetwork(body);
+  }
+
+  private checkNetworkMode(network: SandboxNetwork, requested: string): void {
+    if (network.mode !== requested) {
+      throw new SandboxError(
+        `Network rule of sandbox ${this.id} was changed to ${JSON.stringify(network.mode)} by another call`,
+      );
+    }
+  }
+
   private async *execEvents(
     args: Array<string | ExecOptions>,
   ): AsyncGenerator<ExecEvent> {
@@ -344,13 +380,13 @@ export class Sandbox {
         yield event;
       }
     } catch (error) {
+      // After the exit event the command has finished, and an abort or a
+      // dropped connection only cut off the end of the response.
+      if (exited && (signal?.aborted || error instanceof APIConnectionError)) {
+        return;
+      }
       // An abort surfaces as a transport error; rethrow the caller's reason.
       if (signal?.aborted) {
-        // After the exit event the command has finished, and the abort only
-        // cut off the end of the response.
-        if (exited) {
-          return;
-        }
         throw signal.reason ?? error;
       }
       throw error;
@@ -364,7 +400,7 @@ export class Sandbox {
     const deadline = Date.now() + timeoutSeconds * 1000;
     const delays = backoffDelays();
     for (;;) {
-      const pollError = await this.tryRefresh();
+      const pollError = await transientErrorOf(() => this.refresh());
       if (!pollError) {
         this.checkWaitState(target);
         if (this.reached(target)) {
@@ -376,22 +412,6 @@ export class Sandbox {
         throw this.waitTimeoutError(target, timeoutSeconds, pollError);
       }
       await sleep(delay * 1000);
-    }
-  }
-
-  /**
-   * refresh() for a wait: an error a later poll may not hit (5xx, 429, no
-   * response) is returned, so one failed poll does not end the wait.
-   */
-  private async tryRefresh(): Promise<Error | undefined> {
-    try {
-      await this.refresh();
-      return undefined;
-    } catch (error) {
-      if (isTransient(error)) {
-        return error;
-      }
-      throw error;
     }
   }
 
@@ -429,15 +449,12 @@ export class Sandbox {
     timeoutSeconds: number,
     pollError?: Error,
   ): SandboxTimeoutError {
-    const lastPoll = pollError
-      ? `; the last status check failed: ${pollError.message}`
-      : "";
     const pending = this.restrictionPending()
       ? " with its network rule pending"
       : "";
     return new SandboxTimeoutError(
       `Sandbox ${this.id} still ${JSON.stringify(this.state)}${pending} (waiting for ${JSON.stringify(target)}) ` +
-        `after ${timeoutSeconds}s (terminate it if unwanted)${lastPoll}`,
+        `after ${timeoutSeconds}s (terminate it if unwanted)${lastPollText(pollError)}`,
       { sandboxId: this.id },
     );
   }
@@ -498,12 +515,36 @@ function isTransient(
   );
 }
 
+/**
+ * Run one poll of a wait: an error a later poll may not hit (5xx, 429, no
+ * response) is returned, so one failed poll does not end the wait.
+ */
+async function transientErrorOf(
+  poll: () => Promise<unknown>,
+): Promise<Error | undefined> {
+  try {
+    await poll();
+    return undefined;
+  } catch (error) {
+    if (isTransient(error)) {
+      return error;
+    }
+    throw error;
+  }
+}
+
+function lastPollText(pollError?: Error): string {
+  return pollError
+    ? `; the last status check failed: ${pollError.message}`
+    : "";
+}
+
 function createSpec(
   plan: string,
   image: string,
   timeout: Duration | undefined,
   tags: Record<string, string> | undefined,
-  network: NetworkRule | undefined,
+  network: NetworkRule | null | undefined,
 ): RequestSpec {
   return {
     method: "POST",
@@ -513,16 +554,20 @@ function createSpec(
       tags: tags ?? {},
       timeout_seconds: timeout === undefined ? 0 : parseDuration(timeout),
       ...(image ? { image } : {}),
-      ...(network === undefined ? {} : { network: networkBody(network) }),
+      ...(network === undefined || network === null
+        ? {}
+        : { network: networkBody(network) }),
     },
   };
 }
 
+interface NetworkBody {
+  mode: string;
+  allow: string[];
+}
+
 /** The wire form of a rule; the server refuses a list its mode does not take. */
-function networkBody(
-  rule: NetworkRule,
-  allow?: string[],
-): { mode: string; allow: string[] } {
+function networkBody(rule: NetworkRule, allow?: string[]): NetworkBody {
   const given: { mode: string; allow?: string[] } =
     typeof rule === "string" ? { mode: rule } : rule;
   return {

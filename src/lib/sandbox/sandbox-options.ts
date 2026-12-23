@@ -44,8 +44,8 @@ export interface CreateOptions extends WaitOptions {
   tags?: Record<string, string>;
   /**
    * What the sandbox can reach: "public" (the default), "allowlist" (only
-   * api.deepinfra.com, and DNS) or "blocked".
+   * api.deepinfra.com, and DNS) or "blocked". null means not given.
    */
-  network?: NetworkRule;
+  network?: NetworkRule | null;
   client?: DeepInfraClient;
 }

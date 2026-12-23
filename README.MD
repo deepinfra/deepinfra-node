@@ -97,7 +97,8 @@ await sb.setNetwork("public"); // works on a running or a stopped sandbox
 
 `create()` resolves once the rule is in force. On a running sandbox
 `setNetwork()` waits for that too, for up to 60 seconds (`waitTimeout`), then
-throws `SandboxTimeoutError`. With `wait: false` it resolves after one call, and
+throws `SandboxTimeoutError`. If another call changes the rule meanwhile, it
+throws `SandboxError`. With `wait: false` it resolves after one call, and
 the rule may still be `pending`: until it is `applied`, the earlier rule may
 still hold, and unless the new rule is `public`, `exec` and `fs` calls throw
 `ConflictError` (409). Call `setNetwork()` again to wait for it. A sandbox with
@@ -127,7 +128,8 @@ for await (const event of sb.execStream(
 makes the pending call or loop throw the signal's reason. Neither aborting nor
 leaving an `execStream()` loop early (`break`, `return` or an exception) stops
 the command: it keeps running in the sandbox until it exits or reaches its
-`timeout` (60 seconds by default).
+`timeout` (60 seconds by default). The sandbox no longer counts it as activity,
+so the sandbox's idle `timeout` can stop it: keep that longer than the command.
 
 Auto-terminate with `try`/`finally`:
 
