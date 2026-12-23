@@ -80,7 +80,7 @@ console.log(r.stdout); // hi
 
 The Docker daemon starts on the first `docker` command, which takes about a
 second longer. Images are gone after a `stop()`, and pulls need the `public`
-[network rule](#network-rules). Custom images do not get Docker. See the
+[network rule](#network-rules). Docker is set up in the default image only. See the
 [Docker docs](https://docs.deepinfra.com/sandboxes/overview#docker) for more.
 
 ### Network rules
@@ -169,7 +169,8 @@ Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 `ConflictError` (409, e.g. exec on a stopped sandbox), `RateLimitError`
 (429; for sandboxes that's one of the per-account caps, on active sandboxes or
 on all of them with stopped ones included — `TooManySandboxesError` is an
-alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
+alias; `fs` calls throw it when there are too many file transfers at once, after
+retrying for up to a minute, so try again later), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create()` fails
 while waiting for it to come up, the raised error carries `.sandboxId` so you
 can inspect or terminate the sandbox it created; `SandboxFailedError` also

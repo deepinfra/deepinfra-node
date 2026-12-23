@@ -41,10 +41,11 @@ export class ConflictError extends APIStatusError {}
 export class ContentTooLargeError extends APIStatusError {}
 
 /**
- * The API returned 429: a rate or resource limit was exceeded. For the
- * sandbox API this is one of the per-account caps: on active sandboxes, or on
- * all of them with stopped ones included. TooManySandboxesError is kept as an
- * alias for that reading.
+ * The API returned 429: a rate or resource limit was exceeded. From create()
+ * or start() this is one of the per-account caps: on active sandboxes, or on
+ * all of them with stopped ones included; TooManySandboxesError is kept as an
+ * alias for that reading. From fs calls it means too many file transfers at
+ * once: try again later.
  */
 export class RateLimitError extends APIStatusError {}
 

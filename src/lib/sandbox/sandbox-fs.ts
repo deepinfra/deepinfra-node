@@ -2,7 +2,15 @@ import { RequestSpec } from "@/lib/http";
 import { Sandbox } from "@/lib/sandbox/sandbox";
 import { idPath } from "@/lib/sandbox/paths";
 
-/** File transfer to/from a sandbox (absolute paths inside the guest). */
+/** How long a call waits for room while the server has too many transfers. */
+const BUSY_TIMEOUT = 60;
+
+/**
+ * File transfer to/from a sandbox (absolute paths inside the guest).
+ *
+ * While the server has too many file transfers at once (429), a call is
+ * repeated for up to a minute before it throws RateLimitError.
+ */
 export class SandboxFS {
   private declare readonly sandbox: Sandbox;
 
@@ -35,11 +43,17 @@ export class SandboxFS {
       params: { path },
       content,
       headers: { "Content-Type": "application/octet-stream" },
+      busyTimeout: BUSY_TIMEOUT,
     };
   }
 
   private readSpec(path: string): RequestSpec {
-    return { method: "GET", path: this.contentPath(), params: { path } };
+    return {
+      method: "GET",
+      path: this.contentPath(),
+      params: { path },
+      busyTimeout: BUSY_TIMEOUT,
+    };
   }
 
   private contentPath(): string {

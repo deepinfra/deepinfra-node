@@ -6,6 +6,7 @@ import {
   APITimeoutError,
   AuthenticationError,
   MaxRetriesExceededError,
+  RateLimitError,
   exceptionFromResponse,
 } from "@/lib/errors";
 import { RequestSpec } from "@/lib/http/request-spec";
@@ -62,6 +63,27 @@ export class DeepInfraClient {
   }
 
   async request(spec: RequestSpec): Promise<AxiosResponse> {
+    const giveUp = Date.now() + (spec.busyTimeout ?? 0) * 1000;
+    // Wide jitter: calls that were refused together must not come back together.
+    const delays = backoffDelays(0.5, 10, 2, 0.5);
+    for (;;) {
+      try {
+        return await this.requestOnce(spec);
+      } catch (error) {
+        const delay = delays.next().value * 1000;
+        if (
+          !(error instanceof RateLimitError) ||
+          !this.maxRetries ||
+          Date.now() + delay > giveUp
+        ) {
+          throw error;
+        }
+        await sleep(delay);
+      }
+    }
+  }
+
+  private async requestOnce(spec: RequestSpec): Promise<AxiosResponse> {
     const delays = backoffDelays();
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
       let response: AxiosResponse | undefined;
