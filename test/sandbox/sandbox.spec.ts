@@ -10,6 +10,7 @@ jest.mock("axios", () => {
 });
 
 import {
+  APIConnectionError,
   AuthenticationError,
   ConflictError,
   DeepInfraClient,
@@ -381,6 +382,28 @@ describe("Sandbox", () => {
     body.destroy(new Error("canceled")); // what axios does to the body on abort
 
     expect(await events.next()).toEqual({ done: true, value: undefined });
+  });
+
+  it("exec() returns the result when the connection drops after the exit event", async () => {
+    const body = new PassThrough();
+    requestMock.mockResolvedValueOnce(openStreamResponse(body));
+    body.write('{"stdout":"hi"}\n{"returncode":3}\n');
+
+    const result = testSandbox({}, client).exec("true");
+    setImmediate(() => body.destroy(new Error("aborted")));
+
+    expect(await result).toMatchObject({ stdout: "hi", returncode: 3 });
+  });
+
+  it("exec() rejects when the connection drops before the exit event", async () => {
+    const body = new PassThrough();
+    requestMock.mockResolvedValueOnce(openStreamResponse(body));
+    body.write('{"stdout":"hi"}\n');
+
+    const result = testSandbox({}, client).exec("true");
+    setImmediate(() => body.destroy(new Error("aborted")));
+
+    await expect(result).rejects.toThrow(APIConnectionError);
   });
 
   it("exec() rejects with the signal's reason when aborted before a response", async () => {

@@ -2,7 +2,16 @@ import { RequestSpec } from "@/lib/http";
 import { Sandbox } from "@/lib/sandbox/sandbox";
 import { idPath } from "@/lib/sandbox/paths";
 
-/** File transfer to/from a sandbox (absolute paths inside the guest). */
+/** How long a refused call is repeated, in seconds from the first refusal. */
+const BUSY_TIMEOUT = 60;
+
+/**
+ * File transfer to/from a sandbox (absolute paths inside the guest).
+ *
+ * While the server has too many file transfers at once (429), a call is
+ * repeated for up to a minute after the first refusal, then throws
+ * RateLimitError.
+ */
 export class SandboxFS {
   private declare readonly sandbox: Sandbox;
 
@@ -35,11 +44,17 @@ export class SandboxFS {
       params: { path },
       content,
       headers: { "Content-Type": "application/octet-stream" },
+      busyTimeout: BUSY_TIMEOUT,
     };
   }
 
   private readSpec(path: string): RequestSpec {
-    return { method: "GET", path: this.contentPath(), params: { path } };
+    return {
+      method: "GET",
+      path: this.contentPath(),
+      params: { path },
+      busyTimeout: BUSY_TIMEOUT,
+    };
   }
 
   private contentPath(): string {

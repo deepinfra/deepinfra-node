@@ -10,6 +10,31 @@ export type SandboxState =
   | "deleted"
   | (string & {});
 
+/** What a sandbox can reach; open for the same reason as SandboxState. */
+export type SandboxNetworkMode =
+  | "public"
+  | "allowlist"
+  | "blocked"
+  | (string & {});
+
+/** A sandbox's network rule, and whether it is in force yet. */
+export interface SandboxNetwork {
+  mode: SandboxNetworkMode;
+  allow: string[];
+  /** "pending" until the sandbox's node confirms the rule; null unless the sandbox runs. */
+  status?: "applied" | "pending" | (string & {}) | null;
+}
+
+export function parseSandboxNetwork(
+  data: Record<string, unknown>,
+): SandboxNetwork {
+  return {
+    mode: (data.mode as SandboxNetworkMode) ?? "public",
+    allow: (data.allow as string[]) ?? [],
+    status: (data.status as SandboxNetwork["status"]) ?? null,
+  };
+}
+
 /** Server-side view of a sandbox (GET /v1/sandboxes/{id}). */
 export interface SandboxInfo {
   sandbox_id: string;
@@ -21,6 +46,8 @@ export interface SandboxInfo {
   provider: string;
   /** Why the sandbox failed; empty unless its state is "failed". */
   fail_reason?: string;
+  /** null from a server older than network rules. */
+  network?: SandboxNetwork | null;
 }
 
 export function parseSandboxInfo(data: Record<string, unknown>): SandboxInfo {
@@ -33,5 +60,8 @@ export function parseSandboxInfo(data: Record<string, unknown>): SandboxInfo {
     created_at: (data.created_at as number) ?? 0,
     provider: (data.provider as string) ?? "",
     fail_reason: (data.fail_reason as string) ?? "",
+    network: data.network
+      ? parseSandboxNetwork(data.network as Record<string, unknown>)
+      : null,
   };
 }

@@ -22,7 +22,7 @@ out, and tear it down — in a few lines:
 ```typescript
 import { Sandbox } from "deepinfra";
 
-const sb = await Sandbox.create({ plan: "medium", timeout: "10m" }); // resolves once running
+const sb = await Sandbox.create({ plan: "small", timeout: "10m" }); // resolves once running
 
 const r = await sb.exec(
   "bash",
@@ -66,6 +66,51 @@ not run. A first pull can take minutes, so with an image `create()` waits up
 to 720 seconds by default. An image that cannot start leaves the sandbox
 `failed`, and `SandboxFailedError.failReason` (or `sb.failReason`) says why.
 
+### Docker
+
+`docker` and `docker compose` work in the default image through `exec`:
+
+```typescript
+const sb = await Sandbox.create({ plan: "small" });
+const r = await sb.exec("docker", "run", "--rm", "alpine", "echo", "hi", {
+  timeout: "5m",
+});
+console.log(r.stdout); // hi
+```
+
+The Docker daemon starts on the first `docker` command, which takes about a
+second longer. Images are gone after a `stop()`, and pulls need the `public`
+[network rule](#network-rules). Docker is set up in the default image only. See the
+[Docker docs](https://docs.deepinfra.com/sandboxes/overview#docker) for more.
+
+### Network rules
+
+A sandbox can reach the public internet by default. A network rule limits that:
+
+```typescript
+const offline = await Sandbox.create({ network: "blocked" }); // reaches nothing
+const sb = await Sandbox.create({ network: "allowlist" }); // reaches only api.deepinfra.com, and DNS
+console.log(sb.network); // { mode: "allowlist", allow: ["api.deepinfra.com"], status: "applied" }
+
+await sb.setNetwork("public"); // works on a running or a stopped sandbox
+```
+
+`create()` resolves once the rule is in force. On a running sandbox
+`setNetwork()` waits for that too, for up to about 60 seconds (`waitTimeout`),
+then throws `SandboxTimeoutError`. If another call changes the rule meanwhile,
+it throws `SandboxError`; if the sandbox fails or is deleted,
+`SandboxFailedError`. With `wait: false` it resolves after one call, and the
+rule may still be `pending`: until it is `applied`, the earlier rule may still
+hold, and unless the new rule is `public`, `exec` and `fs` calls throw
+`ConflictError` (409). Call `setNetwork()` again to wait for it. A sandbox with
+a rule other than `public` takes longer to create.
+
+`allowlist` limits where a sandbox connects, not what leaves it. Keep
+unrestricted keys and keys with the `compute:sandbox` scope out of it: such a
+key can change the rule, or create a sandbox without one.
+
+### Streaming, cleanup, lookups and errors
+
 Stream output while a command runs — the last event carries the exit code:
 
 ```typescript
@@ -85,7 +130,8 @@ for await (const event of sb.execStream(
 makes the pending call or loop throw the signal's reason. Neither aborting nor
 leaving an `execStream()` loop early (`break`, `return` or an exception) stops
 the command: it keeps running in the sandbox until it exits or reaches its
-`timeout` (60 seconds by default).
+`timeout` (60 seconds by default). The sandbox no longer counts it as activity,
+so the sandbox's idle `timeout` can stop it: keep that longer than the command.
 
 Auto-terminate with `try`/`finally`:
 
@@ -123,8 +169,10 @@ await sb.exec("python3", "/workspace/script.py", { timeout: "30m" });
 
 Errors are typed: `AuthenticationError` (401), `NotFoundError` (404),
 `ConflictError` (409, e.g. exec on a stopped sandbox), `RateLimitError`
-(429; for sandboxes that's the per-account cap — `TooManySandboxesError` is
-an alias), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
+(429; for sandboxes that's one of the per-account caps, on active sandboxes or
+on all of them with stopped ones included — `TooManySandboxesError` is an
+alias; `fs` calls throw it when there are too many file transfers at once, after
+retrying for up to a minute from the first refusal, so try again later), `CapacityError` (503), plus SDK-side `SandboxTimeoutError` /
 `SandboxFailedError` / `CommandFailedError`. If `Sandbox.create()` fails
 while waiting for it to come up, the raised error carries `.sandboxId` so you
 can inspect or terminate the sandbox it created; `SandboxFailedError` also
