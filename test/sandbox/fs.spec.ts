@@ -63,9 +63,13 @@ describe("SandboxFS while the server has too many transfers", () => {
     expect(data.toString()).toBe("abc");
   });
 
-  it("gives up after a minute", async () => {
-    requestMock.mockResolvedValue(BUSY);
+  // The first attempt alone takes longer than the minute.
+  it("gives up a minute after the first refusal", async () => {
     let now = 0;
+    requestMock.mockResolvedValue(BUSY).mockImplementationOnce(async () => {
+      now += 90_000;
+      return BUSY;
+    });
     const clock = jest.spyOn(Date, "now").mockImplementation(() => now);
     jest.mocked(sleep).mockImplementation(async (ms) => {
       now += ms;
@@ -77,8 +81,8 @@ describe("SandboxFS while the server has too many transfers", () => {
     jest.mocked(sleep).mockImplementation(() => Promise.resolve());
 
     expect(error).toBeInstanceOf(RateLimitError);
-    expect(now).toBeGreaterThan(45_000);
-    expect(now).toBeLessThanOrEqual(60_000);
+    expect(now).toBeGreaterThan(90_000 + 45_000);
+    expect(now).toBeLessThanOrEqual(90_000 + 60_000);
   });
 
   it("does not repeat other calls, or any with maxRetries 0", async () => {

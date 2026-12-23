@@ -247,7 +247,8 @@ export class Sandbox {
   /**
    * Change what a running or stopped sandbox can reach. By default resolve
    * once the rule is in force; with `wait: false` it may still be "pending".
-   * Throws SandboxError if another call changed the rule meanwhile.
+   * Throws SandboxError if another call changed the rule meanwhile, and
+   * SandboxFailedError if the sandbox failed or was deleted during the wait.
    */
   async setNetwork(
     rule: NetworkRule,
@@ -343,15 +344,26 @@ export class Sandbox {
    * The PUT makes the server wait for the node; a GET alone can lag a minute.
    */
   private async repeatNetwork(body: NetworkBody): Promise<SandboxNetwork> {
-    await this.refresh();
-    const network = this.network;
-    if (network) {
-      this.checkNetworkMode(network, body.mode);
-      if (network.status !== "pending") {
-        return network;
-      }
+    const current = await this.freshNetwork(body);
+    if (current && current.status !== "pending") {
+      return current;
     }
-    return this.putNetwork(body);
+    const network = await this.putNetwork(body);
+    // No status: the sandbox no longer runs, and the reply does not say why.
+    return network.status
+      ? network
+      : (await this.freshNetwork(body)) ?? network;
+  }
+
+  private async freshNetwork(
+    body: NetworkBody,
+  ): Promise<SandboxNetwork | null> {
+    await this.refresh();
+    this.checkWaitState(RUNNING);
+    if (this.network) {
+      this.checkNetworkMode(this.network, body.mode);
+    }
+    return this.network;
   }
 
   private checkNetworkMode(network: SandboxNetwork, requested: string): void {

@@ -63,19 +63,24 @@ export class DeepInfraClient {
   }
 
   async request(spec: RequestSpec): Promise<AxiosResponse> {
-    const giveUp = Date.now() + (spec.busyTimeout ?? 0) * 1000;
+    let giveUp: number | undefined;
     // Wide jitter: calls that were refused together must not come back together.
     const delays = backoffDelays(0.5, 10, 2, 0.5);
     for (;;) {
       try {
         return await this.requestOnce(spec);
       } catch (error) {
-        const delay = delays.next().value * 1000;
         if (
           !(error instanceof RateLimitError) ||
-          !this.maxRetries ||
-          Date.now() + delay > giveUp
+          !spec.busyTimeout ||
+          !this.maxRetries
         ) {
+          throw error;
+        }
+        // From the first 429: a slow upload must not use up the time to repeat it.
+        giveUp ??= Date.now() + spec.busyTimeout * 1000;
+        const delay = delays.next().value * 1000;
+        if (Date.now() + delay > giveUp) {
           throw error;
         }
         await sleep(delay);

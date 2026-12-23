@@ -17,6 +17,7 @@ import {
   NetworkRule,
   Sandbox,
   SandboxError,
+  SandboxFailedError,
   SandboxTimeoutError,
 } from "@/index";
 import { sleep } from "@/lib/utils/backoff";
@@ -257,6 +258,54 @@ describe("Sandbox network rules", () => {
     expect(network.status).toBeNull();
     expect(requestMock).toHaveBeenCalledTimes(1);
   });
+
+  // The state is first seen by the check before the PUT, or by the one after it.
+  it.each([
+    ["failed", false],
+    ["failed", true],
+    ["deleted", false],
+    ["deleted", true],
+  ])(
+    "setNetwork() rejects when the sandbox is %s meanwhile (after a PUT: %s)",
+    async (state, afterPut) => {
+      requestMock.mockResolvedValueOnce(reply(rule("blocked", "pending")));
+      if (afterPut) {
+        requestMock
+          .mockResolvedValueOnce(reply(info(rule("blocked", "pending"))))
+          .mockResolvedValueOnce(reply(rule("blocked")));
+      }
+      requestMock.mockResolvedValueOnce(
+        reply({ ...info(rule("blocked")), state, fail_reason: "node lost" }),
+      );
+
+      const error = await runningSandbox()
+        .setNetwork("blocked")
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(SandboxFailedError);
+      expect((error as SandboxFailedError).message).toBe(
+        `Sandbox sb_1 entered state "${state}": node lost`,
+      );
+      expect((error as SandboxFailedError).failReason).toBe("node lost");
+    },
+  );
+
+  it.each(["stopping", "stopped"])(
+    "setNetwork() resolves when the sandbox is %s meanwhile",
+    async (state) => {
+      requestMock
+        .mockResolvedValueOnce(reply(rule("blocked", "pending")))
+        .mockResolvedValueOnce(reply(info(rule("blocked", "pending"))))
+        .mockResolvedValueOnce(reply(rule("blocked")))
+        .mockResolvedValueOnce(reply({ ...info(rule("blocked")), state }));
+
+      const sb = runningSandbox();
+      const network = await sb.setNetwork("blocked");
+
+      expect(network).toEqual(rule("blocked"));
+      expect(sb.state).toBe(state);
+    },
+  );
 
   it("setNetwork() times out with the sandbox id", async () => {
     requestMock.mockResolvedValue(reply(rule("blocked", "pending")));
